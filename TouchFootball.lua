@@ -46,6 +46,9 @@ local SKILLS = {
 	{ id = "juggle", label = "Juggle", on = "juggleOn", show = "juggleButton", toggle = "juggleToggle", key = "juggleKey" },
 }
 
+-- Keys a keybind row cycles through on devices without a keyboard.
+local BIND_CHOICES = { "None", "Q", "E", "R", "F", "C", "V", "X", "Z", "G", "H", "LeftShift", "LeftControl", "Space", "MouseButton1", "MouseButton2" }
+
 local DEFAULT_MENU_KEY_1 = "B"
 local DEFAULT_MENU_KEY_2 = "P"
 
@@ -66,6 +69,13 @@ local statusDot = nil
 local statusText = nil
 local statusNoteUntil = 0
 local skillButtons = {}
+local compact = false
+local gui = nil
+local window = nil
+local lockButton = nil
+local reopenButton = nil
+local aimLocked = false
+local lockTarget = nil
 local skillState = { sneakyHeld = nil, dribbleAt = 0, juggleAt = 0 }
 
 local Settings = {
@@ -122,6 +132,10 @@ local Settings = {
 	juggleNeedBall = true,
 
 	-- Misc.
+	lockButton = true,
+	lockMode = "Toggle",
+	lockSticky = true,
+
 	menuKey1 = DEFAULT_MENU_KEY_1,
 	menuKey2 = DEFAULT_MENU_KEY_2,
 }
@@ -531,6 +545,27 @@ local function getAimTarget()
 	return bestPart, bestPosition
 end
 
+---Check whether a locked target can still be aimed at.
+---@param part BasePart
+---@return boolean
+local function isLiveTarget(part)
+	local character = part.Parent
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	return part:IsDescendantOf(workspaceService) and humanoid ~= nil and humanoid.Health > 0
+end
+
+---Lock the aimbot on or off from the on-screen button.
+---@param value boolean
+local function setAimLock(value)
+	if value and not Settings.aimEnabled then
+		notify("Turn the aimbot on first")
+		return
+	end
+
+	aimLocked = value
+	lockTarget = nil
+end
+
 ---Run the aimbot for this frame.
 local function updateAimbot()
 	if not fovCircle then
@@ -545,11 +580,27 @@ local function updateAimbot()
 	TouchFootball.silentPart = nil
 	TouchFootball.silentPosition = nil
 
-	if not active or not isBindDown(Settings.aimKey) or userInputService:GetFocusedTextBox() then
+	if not active then
+		aimLocked = false
+	end
+
+	if not active or not (isBindDown(Settings.aimKey) or aimLocked) or userInputService:GetFocusedTextBox() then
+		if not aimLocked then
+			lockTarget = nil
+		end
+
 		return
 	end
 
-	local part, position = getAimTarget()
+	-- A locked aim stays on the same player until they are gone.
+	local part, position
+	if aimLocked and Settings.lockSticky and lockTarget and isLiveTarget(lockTarget) then
+		part, position = lockTarget, predictPosition(lockTarget)
+	else
+		part, position = getAimTarget()
+		lockTarget = aimLocked and part or nil
+	end
+
 	if not part then
 		return
 	end
@@ -776,6 +827,17 @@ local function updateSkillButtons()
 			button.BackgroundColor3 = on and COLORS.accent or COLORS.field
 		end
 	end
+
+	if lockButton then
+		local target = aimLocked and lockTarget and lockTarget.Parent
+		lockButton.Visible = Settings.lockButton
+		lockButton.Text = "Lock\n" .. (aimLocked and (target and target.Name:sub(1, 7) or "ON") or "OFF")
+		lockButton.BackgroundColor3 = aimLocked and COLORS.accent or COLORS.field
+	end
+
+	if reopenButton and window then
+		reopenButton.Visible = not window.Visible
+	end
 end
 
 --------------------------------------------------------------------------------
@@ -829,8 +891,6 @@ end
 -- GUI
 --------------------------------------------------------------------------------
 
-local gui = nil
-local window = nil
 local tabs = {}
 local selectedTab = nil
 
@@ -905,6 +965,12 @@ local function addTab(name, order, content, sidebar)
 		selectTab(name)
 	end)
 
+	-- Small screens get one column.
+	if compact then
+		columns.Left.Size = UDim2.fromScale(1, 1)
+		columns.Right.Visible = false
+	end
+
 	local tab = { button = button, bar = bar, page = page, columns = columns, cards = 0 }
 	tabs[name] = tab
 	return tab
@@ -924,7 +990,7 @@ local function addCard(tab, side, title)
 		BackgroundColor3 = COLORS.card,
 		BorderSizePixel = 0,
 		LayoutOrder = tab.cards,
-	}, tab.columns[side])
+	}, tab.columns[compact and "Left" or side])
 	corner(card, 6)
 	outline(card)
 	create("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, card)
@@ -1102,7 +1168,7 @@ local function addSlider(card, text, key, minimum, maximum, step, suffix)
 
 	refresh()
 	connect(bar.InputBegan, function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			activeDrag = setFromX
 			setFromX(input.Position.X)
 		end
@@ -1166,6 +1232,14 @@ local function addKeybind(card, text, key)
 
 	refresh()
 	connect(button.MouseButton1Click, function()
+		-- No keyboard to press a key on, so each tap picks the next one.
+		if not userInputService.KeyboardEnabled then
+			local index = table.find(BIND_CHOICES, Settings[key]) or 0
+			Settings[key] = BIND_CHOICES[index % #BIND_CHOICES + 1]
+			refresh()
+			return
+		end
+
 		button.Text = "..."
 		listeningBind = function(name)
 			Settings[key] = name
@@ -1245,20 +1319,22 @@ local function addInfo(card, text, getter)
 	end)
 end
 
----Create a draggable on-screen button for a move; a tap toggles it.
----@param spec table
----@param index number
-local function makeFloatingButton(spec, index)
+---Create a draggable on-screen button; a tap fires onTap, a press and release fire onDown and onUp.
+---@param config table
+---@return TextButton
+local function makeDraggableButton(config)
+	local size = compact and 50 or 62
 	local button = create("TextButton", {
-		Name = "Skill" .. spec.id,
-		Position = UDim2.new(1, -86, 0.5, -100 + index * 70),
-		Size = UDim2.fromOffset(62, 62),
+		Name = config.name,
+		Position = config.position,
+		Size = UDim2.fromOffset(config.size or size, config.size or size),
 		BackgroundColor3 = COLORS.field,
+		Text = config.text or "",
 		TextColor3 = COLORS.text,
 		Font = Enum.Font.GothamMedium,
-		TextSize = 11,
+		TextSize = compact and 10 or 11,
 		AutoButtonColor = false,
-		Visible = false,
+		Visible = config.visible ~= false,
 		ZIndex = 5,
 	}, gui)
 	corner(button, 31)
@@ -1276,6 +1352,10 @@ local function makeFloatingButton(spec, index)
 			startPoint = input.Position
 			startPosition = button.Position
 			dragged = false
+
+			if config.onDown then
+				config.onDown()
+			end
 		end
 	end)
 
@@ -1297,13 +1377,26 @@ local function makeFloatingButton(spec, index)
 	connect(userInputService.InputEnded, function(input)
 		if startPoint and isPointer(input) then
 			startPoint = nil
-			if not dragged then
-				setSkill(spec, not Settings[spec.on])
+
+			if config.onUp then
+				config.onUp()
+			end
+
+			if not dragged and config.onTap then
+				config.onTap()
 			end
 		end
 	end)
 
-	skillButtons[spec.id] = button
+	return button
+end
+
+---Where the nth on-screen button sits down the right edge.
+---@param index number
+---@return UDim2
+local function stackPosition(index)
+	local size = compact and 50 or 62
+	return UDim2.new(1, -(size + 14), 0.5, -110 + index * (size + 8))
 end
 
 ---Build the window, sidebar and every tab.
@@ -1316,10 +1409,18 @@ local function buildGui()
 		IgnoreGuiInset = true,
 	}, parent)
 
+	-- Phones get a smaller window, a slimmer sidebar and a single column.
+	local viewport = (workspaceService.CurrentCamera or currentCamera).ViewportSize
+	compact = viewport.X < 720 or viewport.Y < 460
+	local windowWidth = compact and math.clamp(viewport.X - 16, 300, 500) or 700
+	local windowHeight = compact and math.clamp(viewport.Y - 16, 220, 320) or 430
+	local sideWidth = compact and 104 or 180
+	local footerHeight = compact and 34 or 40
+
 	window = create("Frame", {
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(700, 430),
+		Size = UDim2.fromOffset(windowWidth, windowHeight),
 		BackgroundColor3 = COLORS.window,
 		BorderSizePixel = 0,
 	}, gui)
@@ -1327,7 +1428,7 @@ local function buildGui()
 	outline(window)
 
 	local sidebar = create("Frame", {
-		Size = UDim2.new(0, 180, 1, 0),
+		Size = UDim2.new(0, sideWidth, 1, 0),
 		BackgroundColor3 = COLORS.side,
 		BorderSizePixel = 0,
 	}, window)
@@ -1341,13 +1442,13 @@ local function buildGui()
 	}, sidebar)
 	create("TextLabel", {
 		Position = UDim2.fromOffset(14, 10),
-		Size = UDim2.new(1, -20, 0, 26),
+		Size = UDim2.new(1, -44, 0, 26),
 		BackgroundTransparency = 1,
-		Text = "Touch Football",
+		Text = compact and "Football" or "Touch Football",
 		TextColor3 = COLORS.text,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Font = Enum.Font.GothamBold,
-		TextSize = 18,
+		TextSize = compact and 15 or 18,
 	}, handle)
 	create("TextLabel", {
 		Position = UDim2.fromOffset(14, 36),
@@ -1362,28 +1463,49 @@ local function buildGui()
 
 	local dragStart, windowStart
 	connect(handle.InputBegan, function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			dragStart = input.Position
 			windowStart = window.Position
 		end
 	end)
 	connect(userInputService.InputChanged, function(input)
-		if dragStart and input.UserInputType == Enum.UserInputType.MouseMovement then
+		if dragStart and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 			local moved = input.Position - dragStart
 			window.Position = UDim2.new(windowStart.X.Scale, windowStart.X.Offset + moved.X, windowStart.Y.Scale, windowStart.Y.Offset + moved.Y)
 		end
 	end)
 	connect(userInputService.InputEnded, function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			dragStart = nil
 			activeDrag = nil
 		end
 	end)
 
-	local tabList = create("Frame", {
-		Position = UDim2.fromOffset(12, 62),
-		Size = UDim2.new(1, -24, 1, -130),
+	-- Hides the menu; the reopen button brings it back.
+	local closeButton = create("TextButton", {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -8, 0, 10),
+		Size = UDim2.fromOffset(24, 24),
+		BackgroundColor3 = COLORS.field,
+		Text = "-",
+		TextColor3 = COLORS.text,
+		Font = Enum.Font.GothamBold,
+		TextSize = 16,
+		AutoButtonColor = true,
+	}, sidebar)
+	corner(closeButton, 4)
+	connect(closeButton.MouseButton1Click, function()
+		window.Visible = false
+	end)
+
+	local tabList = create("ScrollingFrame", {
+		Position = UDim2.fromOffset(8, 56),
+		Size = UDim2.new(1, -16, 1, -(56 + footerHeight + 16)),
 		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 0,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		CanvasSize = UDim2.new(),
 	}, sidebar)
 	create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, tabList)
 
@@ -1401,8 +1523,8 @@ local function buildGui()
 	end
 
 	local content = create("Frame", {
-		Position = UDim2.fromOffset(192, 12),
-		Size = UDim2.new(1, -204, 1, -24),
+		Position = UDim2.fromOffset(sideWidth + 12, 10),
+		Size = UDim2.new(1, -(sideWidth + 22), 1, -20),
 		BackgroundTransparency = 1,
 	}, window)
 
@@ -1410,7 +1532,7 @@ local function buildGui()
 	local footer = create("Frame", {
 		AnchorPoint = Vector2.new(0, 1),
 		Position = UDim2.new(0, 10, 1, -10),
-		Size = UDim2.new(1, -20, 0, 40),
+		Size = UDim2.new(1, -20, 0, footerHeight),
 		BackgroundColor3 = COLORS.field,
 		BorderSizePixel = 0,
 	}, sidebar)
@@ -1450,6 +1572,11 @@ local function buildGui()
 	addCycle(aim, "Method", "aimMethod", { "Camera", "Mouse" })
 	addCycle(aim, "Targets", "aimTargets", { "Teammates", "Enemies", "Everyone" })
 	addCycle(aim, "Target Part", "aimPart", { "HumanoidRootPart", "Head" })
+
+	local lock = addCard(aimbotTab, "Right", "Lock Button")
+	addToggle(lock, "On-Screen Lock Button", "lockButton")
+	addCycle(lock, "Mode", "lockMode", { "Toggle", "Hold" })
+	addToggle(lock, "Keep Same Target", "lockSticky")
 
 	local targeting = addCard(aimbotTab, "Right", "Targeting")
 	addSlider(targeting, "FOV", "aimFov", 30, 600, 5, " px")
@@ -1494,8 +1621,47 @@ local function buildGui()
 	addToggle(juggle, "On-Screen Button", "juggleButton")
 
 	for index, spec in ipairs(SKILLS) do
-		makeFloatingButton(spec, index)
+		skillButtons[spec.id] = makeDraggableButton({
+			name = "Skill" .. spec.id,
+			position = stackPosition(index),
+			visible = false,
+			onTap = function()
+				setSkill(spec, not Settings[spec.on])
+			end,
+		})
 	end
+
+	lockButton = makeDraggableButton({
+		name = "AimLock",
+		position = stackPosition(#SKILLS + 1),
+		text = "Lock\nOFF",
+		onTap = function()
+			if Settings.lockMode == "Toggle" then
+				setAimLock(not aimLocked)
+			end
+		end,
+		onDown = function()
+			if Settings.lockMode == "Hold" then
+				setAimLock(true)
+			end
+		end,
+		onUp = function()
+			if Settings.lockMode == "Hold" then
+				setAimLock(false)
+			end
+		end,
+	})
+
+	reopenButton = makeDraggableButton({
+		name = "Reopen",
+		position = UDim2.new(0, 12, 0, 80),
+		size = 44,
+		text = "TF",
+		visible = false,
+		onTap = function()
+			window.Visible = true
+		end,
+	})
 
 	-- Visuals.
 	local players = addCard(visualsTab, "Left", "Players")
@@ -1657,7 +1823,7 @@ local function initializeScript()
 	end)
 	connect(userInputService.InputBegan, onInputBegan)
 	connect(userInputService.InputChanged, function(input)
-		if activeDrag and input.UserInputType == Enum.UserInputType.MouseMovement then
+		if activeDrag and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 			activeDrag(input.Position.X)
 		end
 	end)
